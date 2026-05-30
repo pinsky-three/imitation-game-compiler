@@ -196,7 +196,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Replace placeholders
     let final_content = template_content
-        .replace("__START_URL__", &initial_url)
+        // Replace __START_URL__ with the goto command including a 60s timeout
+        .replace(
+            "await page.goto(\"__START_URL__\");",
+            &format!(
+                "await page.goto(\"{}\", {{ timeout: 60000 }});",
+                initial_url.replace('"', "\\\"").replace('`', "\\`")
+            ),
+        )
         .replace("// __ACTION_SEQUENCE__", &action_sequence); // Replace the comment line
 
     fs::write(&template_index_path, final_content)?;
@@ -243,9 +250,51 @@ async fn convert_rrweb_to_script(
 
     // --- Stage 3: Code Generation ---
     println!("Step 4: Generating action sequence code...");
-    let action_sequence = generate_action_sequence_code(&actions_with_selectors).await?;
+    let action_sequence = generate_action_sequence_code(&actions_with_selectors, &dom_map).await?;
 
     Ok((initial_url, action_sequence)) // Return both URL and action string
+}
+
+// --- Utility Functions ---
+
+// Function to escape a string for use as a CSS identifier (specifically for #id selectors)
+fn escape_css_identifier(ident: &str) -> String {
+    let mut escaped = String::new();
+    let mut chars = ident.chars().enumerate();
+
+    while let Some((i, c)) = chars.next() {
+        match c {
+            // Allowed characters directly
+            'a'..='z' | 'A'..='Z' | '_' => {
+                escaped.push(c);
+            }
+            // Hyphen allowed if not first character
+            '-' => {
+                if i > 0 {
+                    escaped.push(c);
+                } else {
+                    // Escape hyphen if it's the first character
+                    escaped.push_str(&format!("\\{:x} ", c as u32)); // Use space after hex
+                }
+            }
+            // Digits allowed if not the first character
+            '0'..='9' => {
+                if i > 0 {
+                    escaped.push(c);
+                } else {
+                    // Escape digit if it's the first character
+                    escaped.push_str(&format!("\\{:x} ", c as u32)); // Use space after hex
+                }
+            }
+            // Escape other characters using 6-digit hex unicode escape + space
+            _ => {
+                // Always use 6-digit hex escape + space for simplicity and robustness
+                escaped.push_str(&format!("\\{:06x} ", c as u32));
+            }
+        }
+    }
+    // Trim any trailing space that might have been added by the last escape
+    escaped.trim_end().to_string()
 }
 
 // --- Utility/Placeholder Functions ---
@@ -437,122 +486,45 @@ fn preprocess_rrweb_data(
 // --- Stage 2 Helper Function ---
 fn generate_selectors_for_actions(
     simplified_actions: &[SimplifiedAction],
-    dom_map: &HashMap<i64, NodeInfo>,
+    dom_map: &DomMap,
 ) -> Result<Vec<ActionWithSelector>, Box<dyn Error>> {
     let mut actions_with_selectors = Vec::new();
 
     for action in simplified_actions {
-        let mut generated_selector = format!("TODO:selector_for_rrweb_id_{}", action.rrweb_id); // Default placeholder
+        // Start with rrweb_id for accessing DOM map
+        let rrweb_id = action.rrweb_id;
 
-        if let Some(node_info) = dom_map.get(&action.rrweb_id) {
-            let mut selector_found = false;
+        // Check if we have information about this node in our DOM map
+        let node_info = dom_map.get(&rrweb_id);
 
-            // Helper function to create attribute selectors, escaping quotes
-            let create_attr_selector = |attr: &str, value: &str| -> String {
-                format!("*[{} = \"{}\"]", attr, value.replace('"', "\\\""))
-            };
+        // Get selector using improved generator function
+        let selector_opt = generate_selector_for_node(rrweb_id, dom_map);
 
-            // Strategy 1: Use ID if available and valid
-            if let Some(id_val) = node_info.attributes.get("id") {
-                if !id_val.is_empty() && !id_val.contains(char::is_whitespace) {
-                    generated_selector = format!("#{}", id_val);
-                    selector_found = true;
-                } else if !id_val.is_empty() {
-                    // Use attribute selector for invalid IDs
-                    generated_selector = create_attr_selector("id", id_val);
-                    selector_found = true;
-                }
+        // Create ActionWithSelector with either the generated selector or a fallback
+        let selector = match selector_opt {
+            Some(s) => s,
+            None => {
+                // Failed to generate selector, mark with a special prefix and tag name if available
+                let element_tag = if let Some(node_info) = node_info {
+                    node_info
+                        .tag_name
+                        .as_ref()
+                        .map(|s| s.to_lowercase())
+                        .unwrap_or_else(|| "unknown".to_string())
+                } else {
+                    "unknown".to_string()
+                };
+                format!("SELECTOR_GENERATION_FAILED::{}", element_tag)
             }
+        };
 
-            // Strategy 2: Use data-testid if ID wasn't found/used
-            if !selector_found {
-                if let Some(test_id_val) = node_info.attributes.get("data-testid") {
-                    if !test_id_val.is_empty() {
-                        generated_selector = create_attr_selector("data-testid", test_id_val);
-                        selector_found = true;
-                    }
-                }
-            }
-
-            // Strategy 3: Use data-cy if still not found
-            if !selector_found {
-                if let Some(cy_id_val) = node_info.attributes.get("data-cy") {
-                    if !cy_id_val.is_empty() {
-                        generated_selector = create_attr_selector("data-cy", cy_id_val);
-                        selector_found = true;
-                    }
-                }
-            }
-
-            // Strategy 4: Use name attribute if still not found (often useful for form elements)
-            if !selector_found {
-                if let Some(name_val) = node_info.attributes.get("name") {
-                    if !name_val.is_empty() {
-                        // Optionally, be more specific for form elements
-                        // if let Some(tag) = &node_info.tag_name {
-                        //    if ["input", "button", "select", "textarea"].contains(&tag.to_lowercase().as_str()) {
-                        //        generated_selector = format!("{}[name=\"{}\"]", tag, name_val.replace('"', "\\\""));
-                        //        selector_found = true;
-                        //    }
-                        // }
-                        // For simplicity, use the general attribute selector for now
-                        if !selector_found {
-                            // Check again in case the more specific one above was used
-                            generated_selector = create_attr_selector("name", name_val);
-                            selector_found = true;
-                        }
-                    }
-                }
-            }
-
-            // Strategy 5: Use the first class name if still not found
-            if !selector_found {
-                if let Some(class_val) = node_info.attributes.get("class") {
-                    if !class_val.trim().is_empty() {
-                        // Split by whitespace and take the first non-empty class
-                        if let Some(first_class) = class_val.split_whitespace().next() {
-                            if !first_class.is_empty() {
-                                // Generate selector like tagname.classname
-                                // Escape the class name if it contains special CSS characters (simplistic check)
-                                let mut escaped_class = first_class.to_string();
-                                // Basic escaping - might need refinement for full CSS spec
-                                escaped_class =
-                                    escaped_class.replace(':', "\\:").replace('.', "\\.");
-
-                                if let Some(tag) = &node_info.tag_name {
-                                    generated_selector = format!("{}.{}", tag, escaped_class);
-                                    selector_found = true;
-                                } else {
-                                    // Fallback to attribute selector if tag name is missing
-                                    generated_selector = format!("*.{}", escaped_class);
-                                    selector_found = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Fallback Strategy: If no preferred selector found, mark as failed.
-            if !selector_found {
-                let tag_name = node_info.tag_name.as_deref().unwrap_or("unknown");
-                // Use a specific prefix to identify failed selectors later
-                generated_selector = format!("SELECTOR_GENERATION_FAILED::{}", tag_name);
-            }
-        } else {
-            // If node_info is None (shouldn't happen often if preprocessing is robust)
-            generated_selector = format!(
-                "SELECTOR_GENERATION_FAILED::node_not_found_id_{}",
-                action.rrweb_id
-            );
-        } // Keep the default placeholder if node_info is None
-
+        // Create and add final ActionWithSelector
         actions_with_selectors.push(ActionWithSelector {
             action_type: action.action_type.clone(),
-            _rrweb_id: action.rrweb_id,
+            _rrweb_id: rrweb_id,
             value: action.value.clone(),
             timestamp: action.timestamp,
-            selector: generated_selector, // Use the generated or placeholder selector
+            selector,
         });
     }
 
@@ -563,6 +535,7 @@ fn generate_selectors_for_actions(
 // Generates the sequence of TypeScript Playwright/Stagehand action lines
 async fn generate_action_sequence_code(
     actions_with_selectors: &[ActionWithSelector],
+    dom_map: &DomMap,
 ) -> Result<String, Box<dyn Error>> {
     let mut action_sequence_code = String::new();
 
@@ -582,9 +555,11 @@ async fn generate_action_sequence_code(
             "  // Action: {:?}, Selector: '{}'",
             action.action_type, action.selector
         ));
+
         if let Some(val) = &action.value {
             action_sequence_code.push_str(&format!(", Value: '{}'", val));
         }
+
         action_sequence_code.push('\n');
 
         // Add actual code generation (indented)
@@ -606,19 +581,58 @@ async fn generate_action_sequence_code(
                     let escaped_selector = action.selector.replace('`', "\\`").replace('"', "\\\"");
                     // Remove the explicit waitForSelector, rely on action timeout + try/catch
                     action_sequence_code.push_str("  try {\n");
+
+                    // Add debug code to count and print selector matches
                     action_sequence_code.push_str(&format!(
-                        "    await page.locator(\"{}\").click();\n",
+                        "    // Debug: Count how many elements match the selector\n"
+                    ));
+                    action_sequence_code.push_str(&format!(
+                        "    const count{} = await page.locator(\"{}\").count();\n",
+                        action.timestamp, escaped_selector
+                    ));
+                    action_sequence_code
+                        .push_str(&format!("    if (count{} > 1) {{\n", action.timestamp));
+                    action_sequence_code.push_str(&format!(
+                        "      console.log(`Selector [{}] matched ${{count{}}} elements. Using first() to select the first one.`);\n",
+                        escaped_selector, action.timestamp
+                    ));
+                    action_sequence_code.push_str("    }\n");
+
+                    // Disable strict mode with first() to handle multiple elements
+                    action_sequence_code.push_str(&format!(
+                        "    await page.locator(\"{}\").first().click({{ strict: false }});\n",
                         escaped_selector
                     ));
                     action_sequence_code.push_str("  } catch (error) {\n");
                     action_sequence_code.push_str(&format!(
                         "    console.warn('Action failed for selector [{}]:', (error as Error).message);\n",
-                        escaped_selector.replace('\\', " ")
+                        escaped_selector.replace('\\', "")
                     )); // Log cleaner selector
                     action_sequence_code.push_str("  }\n");
                 }
                 ActionType::Input => {
                     if let Some(val) = &action.value {
+                        // --- Add Check for Valid Fill Target ---
+                        let mut is_fillable = false;
+                        if let Some(node_info) = dom_map.get(&action._rrweb_id) {
+                            if let Some(tag) = &node_info.tag_name {
+                                let lower_tag = tag.to_lowercase();
+                                if lower_tag == "input"
+                                    || lower_tag == "textarea"
+                                    || lower_tag == "select"
+                                {
+                                    is_fillable = true;
+                                }
+                                // Could also check for contenteditable attribute here
+                                // if node_info.attributes.contains_key("contenteditable") { is_fillable = true; }
+                            }
+                        }
+                        if !is_fillable {
+                            action_sequence_code.push_str(&format!("  // Action skipped: Target element for selector [{}] is not fillable (input/textarea/select).\n", action.selector));
+                            continue; // Skip to the next action in the loop
+                        }
+                        // --- End Check ---
+
                         let escaped_selector =
                             action.selector.replace('`', "\\`").replace('"', "\\\"");
                         let escaped_value = val
@@ -626,22 +640,39 @@ async fn generate_action_sequence_code(
                             .replace('`', "\\`")
                             .replace('"', "\\\"");
 
-                        // Remove the explicit waitForSelector
-
                         let is_obscured = val.len() > 20
                             && val.chars().all(|c| {
                                 c.is_ascii_alphanumeric() || c == '=' || c == '+' || c == '/'
                             });
 
                         action_sequence_code.push_str("  try {\n");
+
+                        // Add debug code to count and print selector matches
+                        action_sequence_code.push_str(&format!(
+                            "    // Debug: Count how many elements match the selector\n"
+                        ));
+                        action_sequence_code.push_str(&format!(
+                            "    const count{} = await page.locator(\"{}\").count();\n",
+                            action.timestamp, escaped_selector
+                        ));
+                        action_sequence_code
+                            .push_str(&format!("    if (count{} > 1) {{\n", action.timestamp));
+                        action_sequence_code.push_str(&format!(
+                            "      console.log(`Selector [{}] matched ${{count{}}} elements. Using first() to select the first one.`);\n",
+                            escaped_selector, action.timestamp
+                        ));
+                        action_sequence_code.push_str("    }\n");
+
                         if is_obscured {
                             action_sequence_code.push_str(
                                 "    // Input value seems obscured/masked, using placeholder:\n",
                             );
-                            action_sequence_code.push_str(&format!("    await page.locator(\"{}\").fill(\"TODO: Add realistic test data\");\n", escaped_selector));
+                            // Disable strict mode with first() for input fields too
+                            action_sequence_code.push_str(&format!("    await page.locator(\"{}\").first().fill(\"TODO: Add realistic test data\", {{ strict: false }});\n", escaped_selector));
                         } else {
+                            // Disable strict mode with first() for input fields
                             action_sequence_code.push_str(&format!(
-                                "    await page.locator(\"{}\").fill(\"{}\");\n",
+                                "    await page.locator(\"{}\").first().fill(\"{}\", {{ strict: false }});\n",
                                 escaped_selector, escaped_value
                             ));
                         }
@@ -663,3 +694,181 @@ async fn generate_action_sequence_code(
 // fn format_node_context_for_llm(node: &NodeInfo, parent: Option<&NodeInfo>) -> String { /* ... */ String::new() }
 // async fn call_llm_selector_api(prompt: &str) -> Result<String, Box<dyn Error>> { Ok("llm_generated_selector".to_string()) }
 // async fn call_llm_code_generation_api(prompt: &str) -> Result<String, Box<dyn Error>> { Ok("llm_generated_code".to_string()) }
+
+// --- Stage 2 Helper Functions ---
+// Generate selector for a specific DOM node
+fn generate_selector_for_node(node_id: i64, dom_map: &DomMap) -> Option<String> {
+    let node_info = dom_map.get(&node_id)?;
+
+    // Extract tag name or default to "unknown"
+    let tag_name = node_info
+        .tag_name
+        .as_ref()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // ----- ID-based selector (highest priority) -----
+    if let Some(id) = node_info.attributes.get("id") {
+        if !id.is_empty() {
+            // Use ID-based selector (most reliable)
+            return Some(format!("#{}", id));
+        }
+    }
+
+    // ----- Test ID selectors (high priority) -----
+    if let Some(test_attr) = ["data-testid", "data-cy", "data-test", "name"]
+        .iter()
+        .find(|&attr| {
+            if let Some(val) = node_info.attributes.get(*attr) {
+                !val.is_empty()
+            } else {
+                false
+            }
+        })
+    {
+        // If found, create attribute selector
+        let test_id = node_info.attributes.get(*test_attr).unwrap();
+        return Some(format!("{}[{}=\"{}\"]", tag_name, test_attr, test_id));
+    }
+
+    // ----- Position-based selector with CSS class (medium priority) -----
+    if let Some(class_str) = node_info.attributes.get("class") {
+        if !class_str.is_empty() {
+            // Get first class from space-separated list
+            let first_class = class_str.split_whitespace().next().unwrap_or("");
+            if !first_class.is_empty() {
+                // Try to make a more specific selector by including:
+                // 1. Tag name
+                // 2. Class
+                // 3. Text content (if available and reasonable length)
+
+                // Basic selector with tag and class
+                let selector = format!("{}[class *= \"{}\"]", tag_name, first_class);
+
+                // Add text content for links and buttons if available
+                if (tag_name == "a" || tag_name == "button")
+                    && node_info._text_content.is_some()
+                    && node_info._text_content.as_ref().unwrap().len() <= 30
+                {
+                    // For links and buttons with short text, add text content
+                    let text = node_info._text_content.as_ref().unwrap();
+                    if !text.is_empty() {
+                        // Create more specific selector with text content for links and buttons
+                        return Some(format!(
+                            "{}:has-text(\"{}\")",
+                            selector,
+                            text.replace('"', "\\\"")
+                        ));
+                    }
+                }
+
+                // Add position info for better specificity if parent is available
+                if let Some(parent_id) = node_info._parent_id {
+                    if let Some(parent_info) = dom_map.get(&parent_id) {
+                        if let Some(parent_tag) = &parent_info.tag_name {
+                            let parent_tag = parent_tag.to_lowercase();
+
+                            // Find position among siblings with same tag
+                            let position = find_position_among_siblings(
+                                node_id,
+                                parent_id,
+                                tag_name.as_str(),
+                                dom_map,
+                            );
+                            if position > 0 {
+                                // Add nth-child selector for better specificity
+                                return Some(format!(
+                                    "{} {}:nth-child({})",
+                                    parent_tag, selector, position
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                return Some(selector);
+            }
+        }
+    }
+
+    // ----- Fallback to tag + attributes (low priority) -----
+    for useful_attr in &["type", "role", "aria-label", "placeholder", "title", "alt"] {
+        if let Some(attr_val) = node_info.attributes.get(*useful_attr) {
+            if !attr_val.is_empty() {
+                return Some(format!(
+                    "{}[{}=\"{}\"]",
+                    tag_name,
+                    useful_attr,
+                    attr_val.replace('"', "\\\"")
+                ));
+            }
+        }
+    }
+
+    // ----- Fallback with parent path (very low priority) -----
+    let mut path_components = Vec::new();
+    let mut current_id = node_id;
+    let mut depth = 0;
+
+    // Build path up to 3 levels deep
+    while depth < 3 {
+        if let Some(info) = dom_map.get(&current_id) {
+            // Add tag name to path
+            if let Some(tag) = &info.tag_name {
+                path_components.push(tag.to_lowercase());
+            } else {
+                path_components.push("unknown".to_string());
+            }
+
+            // Move to parent
+            if let Some(parent_id) = info._parent_id {
+                current_id = parent_id;
+                depth += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Reverse to get correct path (body > div > span)
+    path_components.reverse();
+    if path_components.len() >= 2 {
+        return Some(path_components.join(" > "));
+    }
+
+    // Last resort - just tag name if nothing else
+    Some(tag_name)
+}
+
+// Helper function to find position among siblings with the same tag
+fn find_position_among_siblings(
+    node_id: i64,
+    parent_id: i64,
+    tag_name: &str,
+    dom_map: &DomMap,
+) -> usize {
+    let mut position = 0;
+
+    if let Some(parent_info) = dom_map.get(&parent_id) {
+        // We can't access children directly as the NodeInfo struct doesn't have this field
+        // Instead, we need to search through the entire dom_map to find nodes with this parent
+        for (&id, info) in dom_map.iter() {
+            if let Some(info_parent_id) = info._parent_id {
+                if info_parent_id == parent_id {
+                    if let Some(child_tag) = &info.tag_name {
+                        if child_tag.to_lowercase() == tag_name {
+                            position += 1;
+                            if id == node_id {
+                                return position;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    0
+}
